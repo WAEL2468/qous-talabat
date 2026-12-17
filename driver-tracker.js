@@ -1,98 +1,87 @@
-// customer-map.js
-import { supabase } from "./supabaseClient";
-import { listenToDriver, stopListening } from "./customer-map";
-let map = null;
-let driverMarker = null;
-let currentChannel = null;
+// driver-tracker.js
+import { supabase } from "./supabaseClient"; // تأكد إن الاسم مطابق لملفك
+import { startTracking, stopTracking } from "./driver-tracker";س
+let watchId = null;
+let wakeLock = null;
+let lastSentTime = 0;
 
-// أيقونة المندوب
-const driverIcon = L.icon({
-  iconUrl: "https://cdn-icons-png.flaticon.com/512/2972/2972185.png",
-  iconSize: [40, 40],
-  iconAnchor: [20, 40],
-});
-
-// دالة تجهيز الخريطة (بتشتغل فقط لما عنصر الخريطة يكون موجود)
-function initMap(lat = 25.9154, lng = 32.7611) {
-  const mapElement = document.getElementById("map");
-  if (!mapElement) {
-    console.error("عنصر الخريطة <div id='map'></div> غير موجود في الصفحة");
-    return false;
-  }
-
-  // لو الخريطة متجهزة بالفعل، متعملهاش تاني
-  if (map) return true;
-
-  map = L.map("map").setView([lat, lng], 14);
-
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    attribution: "© OpenStreetMap",
-  }).addTo(map);
-
-  return true;
-}
-
-// دالة تحريك أو إنشاء علامة المندوب
-function updateDriverMarker(lat, lng) {
-  if (!lat || !lng || !map) return;
-
-  if (!driverMarker) {
-    driverMarker = L.marker([lat, lng], { icon: driverIcon }).addTo(map);
-    map.setView([lat, lng], 15);
-  } else {
-    driverMarker.setLatLng([lat, lng]);
-    map.panTo([lat, lng]);
+// منع شاشة موبايل المندوب من الإطفاء أثناء التوصيل (حتى لا يقف الـ GPS)
+async function keepScreenAwake() {
+  try {
+    if ("wakeLock" in navigator) {
+      wakeLock = await navigator.wakeLock.request("screen");
+    }
+  } catch (err) {
+    console.warn("لم يتم تفعيل منع قفل الشاشة:", err.message);
   }
 }
 
-// الدالة الرئيسية لتتبع الأوردر
-export async function listenToDriver(orderId) {
-  // 1. نجهز الخريطة الأول
-  if (!initMap()) return null;
+function releaseScreenAwake() {
+  if (wakeLock) {
+    wakeLock.release().catch(() => {});
+    wakeLock = null;
+  }
+}
 
-  // 2. نجيب آخر موقع متسجل للمندوب فوراً أول ما العميل يفتح الصفحة
-  const { data: order, error } = await supabase
-    .from("orders")
-    .select("driver_lat, driver_lng")
-    .eq("id", orderId)
-    .single();
-
-  if (!error && order?.driver_lat && order?.driver_lng) {
-    updateDriverMarker(order.driver_lat, order.driver_lng);
+export async function startTracking(orderId) {
+  if (!navigator.geolocation) {
+    alert("المتصفح لا يدعم تحديد الموقع (GPS)");
+    return;
   }
 
-  // 3. لو فيه اشتراك قديم نقفله الأول عشان ميتكررش
-  if (currentChannel) {
-    supabase.removeChannel(currentChannel);
+  // لو فيه تتبع شغال قبل كده نقفله الأول عشان ميتكررش
+  if (watchId !== null) {
+    stopTracking();
   }
 
-  // 4. نسمع أي تحديث جديد من Supabase لايف
-  currentChannel = supabase
-    .channel(`order-track-${orderId}`)
-    .on(
-      "postgres_changes",
-      {
-        event: "UPDATE",
-        schema: "public",
-        table: "orders",
-        filter: `id=eq.${orderId}`,
-      },
-      (payload) => {
-        const { driver_lat, driver_lng } = payload.new;
-        updateDriverMarker(driver_lat, driver_lng);
+  await keepScreenAwake();
+
+  watchId = navigator.geolocation.watchPosition(
+    async (position) => {
+      const now = Date.now();
+      // إرسال الإحداثيات كل 5 ثواني على الأقل لتوفير باقة المندوب والحد المجاني لـ Supabase
+      if (now - lastSentTime < 5000) return;
+      lastSentTime = now;
+
+      const { latitude, longitude } = position.coords;
+
+      const { error } = await supabase
+        .from("orders")
+        .update({
+          status: "on_the_way",
+          driver_lat: latitude,
+          driver_lng: longitude,
+          driver_updated_at: new Date().toISOString(),
+        })
+        .eq("id", orderId);
+
+      if (error) {
+        console.error("خطأ في تحديث موقع المندوب:", error.message);
       }
-    )
-    .subscribe();
-
-  return currentChannel;
+    },
+    (error) => {
+      if (error.code === error.PERMISSION_DENIED) {
+        alert("يرجى السماح بصلاحية الموقع (GPS) للمتصفح حتى يتمكن العميل من تتبع الطلب.");
+      } else if (error.code === error.POSITION_UNAVAILABLE) {
+        alert("تعذر تحديد الموقع، تأكد من تفعيل الـ GPS في الهاتف.");
+      } else if (error.code === error.TIMEOUT) {
+        console.warn("انتهى وقت محاولة تحديد الموقع، جاري المحاولة مرة أخرى...");
+      }
+    },
+    {
+      enableHighAccuracy: true,
+      maximumAge: 5000,
+      timeout: 15000,
+    }
+  );
 }
 
-// دالة إيقاف التتبع لما العميل يقفل صفحة الأوردر
-export function stopListening() {
-  if (currentChannel) {
-    supabase.removeChannel(currentChannel);
-    currentChannel = null;
+export function stopTracking() {
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
   }
+  releaseScreenAwake();
 }
-window.listenToDriver = listenToDriver;
-window.stopListening = stopListening;
+window.startTracking = startTracking;
+window.stopTracking = stopTracking;
